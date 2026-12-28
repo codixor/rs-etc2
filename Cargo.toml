@@ -1,0 +1,90 @@
+[package]
+name = "etc2_rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+resolver = "3"
+license = "MIT OR Apache-2.0"
+description = "Pure-Rust OpenGL ES 3.0 ETC1/ETC2/EAC (all 11 formats) encoder, spec-exact decoder, KTX v1 writer/reader, and EtcTool-compatible CLI"
+readme = "README.md"
+repository = "https://github.com/codixor/rs-etc2"
+keywords = ["etc2", "eac", "ktx", "texture", "compression"]
+categories = ["compression", "graphics", "multimedia::images"]
+exclude = [".DS_Store", ".github/", "mise.toml", "deny.toml", "clippy.toml"]
+
+[lib]
+name = "etc2_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "etctool-rs"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[bench]]
+name = "encode_bench"
+harness = false
+
+[features]
+default = ["cli", "parallel"]
+parallel = ["dep:rayon"]
+png = ["dep:png"]
+cli = ["png", "dep:clap"]
+
+[dependencies]
+thiserror = "2"
+rayon = { version = "1.10", optional = true }
+png = { version = "0.17", optional = true }
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
+
+[dev-dependencies]
+divan = "0.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"
+many_single_char_names = "allow"
+similar_names = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+incremental = false
+strip = "symbols"
+panic = "unwind"
+overflow-checks = true
+
+[profile.min-size]
+inherits = "release"
+opt-level = "z"
+panic = "abort"
+
+[profile.release-debuginfo]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
+split-debuginfo = "packed"
+
+[profile.bench]
+inherits = "release"
+strip = "none"

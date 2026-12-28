@@ -1,0 +1,27 @@
+[tools]
+rust = "1.100"
+
+[tasks.gate]
+description = "Full quality gate: fmt, clippy (all-features & no-default-features), nextest, doctests"
+run = [
+    "cargo fmt --all --check",
+    "cargo clippy --locked --all-targets --all-features -- -D warnings",
+    "cargo clippy --locked --no-default-features -- -D warnings",
+    "cargo nextest run --locked --all-features",
+    "cargo test --locked --doc",
+]
+
+[tasks.audit]
+description = "Supply-chain license and vulnerability checks"
+run = [
+    "cargo deny check",
+    "cargo audit",
+]
+
+[tasks.bench]
+description = "Run Divan micro-benchmarks"
+run = "cargo bench --bench encode_bench"
+
+[tasks.build-native]
+description = "Build optimized release binary for host CPU"
+run = "RUSTFLAGS='-C target-cpu=native -C force-frame-pointers=no' cargo build --release"
