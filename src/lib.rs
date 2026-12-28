@@ -14,6 +14,8 @@
 //! - `png` *(enabled by `cli`)*: PNG decoding/encoding normalized to RGBA8.
 //! - `cli` *(default)*: `etctool-rs` binary supporting drop-in `EtcTool` flags, `decode`, and
 //!   zero-overhead raw RGBA8 streaming.
+//! - `async-tokio` *(opt-in)*: Non-blocking Tokio async bridge ([`AsyncEncoder`] and `*_async`
+//!   helpers) with cooperative cancellation and panic containment.
 //!
 //! # Example
 //! ```
@@ -30,11 +32,13 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "async-tokio"))]
 #[doc = include_str!("../README.md")]
 #[allow(dead_code)]
 struct ReadmeDoctests;
 
+#[cfg(feature = "async-tokio")]
+pub mod async_tokio;
 pub mod block;
 #[cfg(feature = "cli")]
 pub mod cli;
@@ -45,6 +49,12 @@ mod etc2_rgb;
 pub mod format;
 pub mod ktx;
 
+#[cfg(feature = "async-tokio")]
+pub use async_tokio::{
+    AsyncEncoder, MAX_POOL_THREADS, decode_format_rgba8_async, decode_r11_f32_async,
+    decode_rg11_f32_async, decode_rgba8_async, encode_format_async, encode_r11_f32_async,
+    encode_rg11_f32_async, encode_rgba8_async,
+};
 pub use block::{Block4x4, BlockWeights, Dimensions, ErrorMetric};
 pub use decode::{
     decode_block, decode_etc1_block, decode_format_rgba8, decode_format_rgba8_into,
@@ -324,27 +334,50 @@ pub fn encode_block(block: &Block4x4, options: &EncodeOptions) -> ([u8; 16], Rgb
     (bytes, mode)
 }
 
-/// Batched sequential/parallel block dispatch shared by all 11 formats.
+/// Internal zero-cost cancellation check hook monomorphized across sync (`NeverCancel`) and
+/// async (`AtomicCancel`) codec loops.
+pub(crate) trait CancelCheck: Sync {
+    /// Returns `true` if the operation has been cancelled and should abort promptly.
+    fn is_cancelled(&self) -> bool;
+}
+
+/// Zero-sized no-op cancellation hook for synchronous APIs (compiles away completely).
+pub(crate) struct NeverCancel;
+
+impl CancelCheck for NeverCancel {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// Batched sequential/parallel block dispatch with cooperative cancellation shared by all 11 formats.
 ///
-/// - Runs sequentially when `block_count < 256` or `jobs == 1` (or `parallel` feature disabled).
-/// - Inherits the active Rayon pool when `jobs == 0`.
-/// - Uses `BLOCKS_PER_TASK = 16` per Rayon task with lock-free `fold`/`reduce` stats aggregation.
-#[cfg_attr(not(feature = "parallel"), allow(clippy::unnecessary_wraps))]
-fn dispatch_blocks<F>(
+/// - Runs sequentially when `block_count < 256` or `jobs == 1` (or `parallel` feature disabled),
+///   checking `cancel.is_cancelled()` once per block row `by`.
+/// - Inherits the active Rayon pool when `jobs == 0`, checking `cancel.is_cancelled()` once per
+///   `BLOCKS_PER_TASK` (16-block) batch via `try_fold`/`try_reduce`.
+fn dispatch_blocks_cancellable<F, C>(
     dims: Dimensions,
     bpb: usize,
     jobs: usize,
     out: &mut [u8],
+    cancel: &C,
     encode_one: F,
 ) -> Result<EncodeStats, EncodeError>
 where
     F: Fn(u32, u32, &mut [u8], &mut EncodeStats) + Sync,
+    C: CancelCheck,
 {
-    let run_sequential = |dst_buf: &mut [u8]| -> EncodeStats {
+    let run_sequential = |dst_buf: &mut [u8]| -> Result<EncodeStats, EncodeError> {
         let bw = dims.blocks_x() as usize;
         let bh = dims.blocks_y() as usize;
         let mut stats = EncodeStats::default();
         for by in 0..bh {
+            if cancel.is_cancelled() {
+                return Err(EncodeError::TaskCancelled);
+            }
             let row_start = by * bw * bpb;
             for bx in 0..bw {
                 let off = row_start + bx * bpb;
@@ -356,23 +389,29 @@ where
                 );
             }
         }
-        stats
+        if cancel.is_cancelled() {
+            return Err(EncodeError::TaskCancelled);
+        }
+        Ok(stats)
     };
 
     #[cfg(feature = "parallel")]
     {
         let block_count = dims.block_count();
         if jobs == 1 || block_count < PARALLEL_MIN_BLOCKS {
-            return Ok(run_sequential(out));
+            return run_sequential(out);
         }
 
-        let run_parallel = |dst_buf: &mut [u8]| -> EncodeStats {
+        let run_parallel = |dst_buf: &mut [u8]| -> Result<EncodeStats, EncodeError> {
             let bw = dims.blocks_x() as usize;
             let chunk_bytes = bpb * BLOCKS_PER_TASK;
-            dst_buf
+            let result = dst_buf
                 .par_chunks_mut(chunk_bytes)
                 .enumerate()
-                .fold(EncodeStats::default, |mut stats, (task_idx, task_buf)| {
+                .try_fold(EncodeStats::default, |mut stats, (task_idx, task_buf)| {
+                    if cancel.is_cancelled() {
+                        return Err(EncodeError::TaskCancelled);
+                    }
                     let base_block = task_idx * BLOCKS_PER_TASK;
                     for (local_idx, dst) in task_buf.chunks_exact_mut(bpb).enumerate() {
                         let idx = base_block + local_idx;
@@ -380,23 +419,27 @@ where
                         let by = (idx / bw) as u32;
                         encode_one(bx, by, dst, &mut stats);
                     }
-                    stats
+                    Ok(stats)
                 })
-                .reduce(EncodeStats::default, EncodeStats::merge)
+                .try_reduce(EncodeStats::default, |a, b| Ok(a.merge(b)))?;
+            if cancel.is_cancelled() {
+                return Err(EncodeError::TaskCancelled);
+            }
+            Ok(result)
         };
 
         if jobs == 0 {
-            Ok(run_parallel(out))
+            run_parallel(out)
         } else {
             let threads = jobs.min((block_count / 32).max(1));
             if threads <= 1 {
-                Ok(run_sequential(out))
+                run_sequential(out)
             } else {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
                     .map_err(|e| EncodeError::ThreadPoolBuild(e.to_string()))?;
-                Ok(pool.install(|| run_parallel(out)))
+                pool.install(|| run_parallel(out))
             }
         }
     }
@@ -404,7 +447,7 @@ where
     #[cfg(not(feature = "parallel"))]
     {
         let _ = jobs;
-        Ok(run_sequential(out))
+        run_sequential(out)
     }
 }
 
@@ -488,20 +531,13 @@ fn encode_rgba_block_for_format(
     }
 }
 
-/// Encodes a tightly packed RGBA8 image into a caller-provided compressed block buffer in any of
-/// the 11 OpenGL ES 3.0 [`TextureFormat`]s.
-///
-/// Output bytes and [`EncodeStats`] are 100% deterministic regardless of `options.jobs`.
-///
-/// # Errors
-/// Returns [`EncodeError::InputSizeMismatch`], [`EncodeError::OutputSizeMismatch`], or
-/// [`EncodeError::ThreadPoolBuild`].
-pub fn encode_format_into(
+pub(crate) fn encode_format_into_cancellable<C: CancelCheck>(
     rgba: &[u8],
     dims: Dimensions,
     format: TextureFormat,
     options: &EncodeOptions,
     out: &mut [u8],
+    cancel: &C,
 ) -> Result<EncodeStats, EncodeError> {
     if rgba.len() != dims.rgba_byte_len() {
         return Err(EncodeError::InputSizeMismatch {
@@ -518,10 +554,35 @@ pub fn encode_format_into(
     }
 
     let bpb = format.block_byte_len();
-    dispatch_blocks(dims, bpb, options.jobs, out, |bx, by, dst, stats| {
-        let block = Block4x4::extract(rgba, dims, bx, by);
-        encode_rgba_block_for_format(&block, format, options, dst, stats);
-    })
+    dispatch_blocks_cancellable(
+        dims,
+        bpb,
+        options.jobs,
+        out,
+        cancel,
+        |bx, by, dst, stats| {
+            let block = Block4x4::extract(rgba, dims, bx, by);
+            encode_rgba_block_for_format(&block, format, options, dst, stats);
+        },
+    )
+}
+
+/// Encodes a tightly packed RGBA8 image into a caller-provided compressed block buffer in any of
+/// the 11 OpenGL ES 3.0 [`TextureFormat`]s.
+///
+/// Output bytes and [`EncodeStats`] are 100% deterministic regardless of `options.jobs`.
+///
+/// # Errors
+/// Returns [`EncodeError::InputSizeMismatch`], [`EncodeError::OutputSizeMismatch`], or
+/// [`EncodeError::ThreadPoolBuild`].
+pub fn encode_format_into(
+    rgba: &[u8],
+    dims: Dimensions,
+    format: TextureFormat,
+    options: &EncodeOptions,
+    out: &mut [u8],
+) -> Result<EncodeStats, EncodeError> {
+    encode_format_into_cancellable(rgba, dims, format, options, out, &NeverCancel)
 }
 
 /// Encodes a tightly packed RGBA8 image into a newly allocated compressed byte vector in any of
@@ -652,20 +713,13 @@ fn extract_rg11_block_f32(
     (r, g)
 }
 
-/// Encodes normalized `f32` single-channel samples (`[0.0, 1.0]` for `R11`, `[-1.0, 1.0]` for
-/// `SignedR11`) into a caller-provided 8-byte/block EAC buffer.
-///
-/// Non-finite inputs (`NaN`, `±inf`) are clamped safely without panicking.
-///
-/// # Errors
-/// Returns [`EncodeError::UnsupportedFormat`], [`EncodeError::InputSizeMismatch`],
-/// [`EncodeError::OutputSizeMismatch`], or [`EncodeError::ThreadPoolBuild`].
-pub fn encode_r11_f32_into(
+pub(crate) fn encode_r11_f32_into_cancellable<C: CancelCheck>(
     samples: &[f32],
     dims: Dimensions,
     format: TextureFormat,
     options: &EncodeOptions,
     out: &mut [u8],
+    cancel: &C,
 ) -> Result<EncodeStats, EncodeError> {
     let signed = match format {
         TextureFormat::R11 => false,
@@ -692,7 +746,7 @@ pub fn encode_r11_f32_into(
     }
 
     let effort = options.effort.value();
-    dispatch_blocks(dims, 8, options.jobs, out, |bx, by, dst, stats| {
+    dispatch_blocks_cancellable(dims, 8, options.jobs, out, cancel, |bx, by, dst, stats| {
         let block = extract_r11_block_f32(samples, dims, bx, by);
         let mut vals = [0i32; 16];
         for p in 0..16 {
@@ -706,6 +760,24 @@ pub fn encode_r11_f32_into(
         dst.copy_from_slice(&bytes);
         stats.record_r11(was_const);
     })
+}
+
+/// Encodes normalized `f32` single-channel samples (`[0.0, 1.0]` for `R11`, `[-1.0, 1.0]` for
+/// `SignedR11`) into a caller-provided 8-byte/block EAC buffer.
+///
+/// Non-finite inputs (`NaN`, `±inf`) are clamped safely without panicking.
+///
+/// # Errors
+/// Returns [`EncodeError::UnsupportedFormat`], [`EncodeError::InputSizeMismatch`],
+/// [`EncodeError::OutputSizeMismatch`], or [`EncodeError::ThreadPoolBuild`].
+pub fn encode_r11_f32_into(
+    samples: &[f32],
+    dims: Dimensions,
+    format: TextureFormat,
+    options: &EncodeOptions,
+    out: &mut [u8],
+) -> Result<EncodeStats, EncodeError> {
+    encode_r11_f32_into_cancellable(samples, dims, format, options, out, &NeverCancel)
 }
 
 /// Encodes normalized `f32` single-channel samples into a newly allocated `R11` / `SIGNED_R11`
@@ -736,23 +808,13 @@ pub fn encode_r11_f32(
     Ok((out, stats))
 }
 
-/// Encodes interleaved normalized `f32` two-channel samples (`width * height * 2`,
-/// `[0.0, 1.0]` for `Rg11`, `[-1.0, 1.0]` for `SignedRg11`) into a caller-provided 16-byte/block
-/// EAC buffer.
-///
-/// When `options.metric == ErrorMetric::NormalXyz`, applies per-pixel tangent-space Jacobian
-/// weights (`1 + nx^2 / nz^2` and `1 + ny^2 / nz^2`) to minimize reconstructed 3D normal angular
-/// distortion.
-///
-/// # Errors
-/// Returns [`EncodeError::UnsupportedFormat`], [`EncodeError::InputSizeMismatch`],
-/// [`EncodeError::OutputSizeMismatch`], or [`EncodeError::ThreadPoolBuild`].
-pub fn encode_rg11_f32_into(
+pub(crate) fn encode_rg11_f32_into_cancellable<C: CancelCheck>(
     samples: &[f32],
     dims: Dimensions,
     format: TextureFormat,
     options: &EncodeOptions,
     out: &mut [u8],
+    cancel: &C,
 ) -> Result<EncodeStats, EncodeError> {
     let signed = match format {
         TextureFormat::Rg11 => false,
@@ -780,7 +842,7 @@ pub fn encode_rg11_f32_into(
 
     let effort = options.effort.value();
     let use_normal_weights = matches!(options.metric, ErrorMetric::NormalXyz);
-    dispatch_blocks(dims, 16, options.jobs, out, |bx, by, dst, stats| {
+    dispatch_blocks_cancellable(dims, 16, options.jobs, out, cancel, |bx, by, dst, stats| {
         let (rf, gf) = extract_rg11_block_f32(samples, dims, bx, by);
         let mut vals_r = [0i32; 16];
         let mut vals_g = [0i32; 16];
@@ -817,6 +879,27 @@ pub fn encode_rg11_f32_into(
         dst[8..16].copy_from_slice(&bytes_g);
         stats.record_r11(both_const);
     })
+}
+
+/// Encodes interleaved normalized `f32` two-channel samples (`width * height * 2`,
+/// `[0.0, 1.0]` for `Rg11`, `[-1.0, 1.0]` for `SignedRg11`) into a caller-provided 16-byte/block
+/// EAC buffer.
+///
+/// When `options.metric == ErrorMetric::NormalXyz`, applies per-pixel tangent-space Jacobian
+/// weights (`1 + nx^2 / nz^2` and `1 + ny^2 / nz^2`) to minimize reconstructed 3D normal angular
+/// distortion.
+///
+/// # Errors
+/// Returns [`EncodeError::UnsupportedFormat`], [`EncodeError::InputSizeMismatch`],
+/// [`EncodeError::OutputSizeMismatch`], or [`EncodeError::ThreadPoolBuild`].
+pub fn encode_rg11_f32_into(
+    samples: &[f32],
+    dims: Dimensions,
+    format: TextureFormat,
+    options: &EncodeOptions,
+    out: &mut [u8],
+) -> Result<EncodeStats, EncodeError> {
+    encode_rg11_f32_into_cancellable(samples, dims, format, options, out, &NeverCancel)
 }
 
 /// Encodes interleaved normalized `f32` two-channel samples into a newly allocated

@@ -30,6 +30,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo clippy --locked --no-default-features -- -D warnings
+      - run: cargo clippy --locked --no-default-features --features async-tokio --all-targets -- -D warnings
+      - run: cargo clippy --locked --no-default-features --features parallel,async-tokio --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -44,7 +46,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --all-features
       - run: cargo test --locked --no-default-features
+      - run: cargo test --locked --no-default-features --features async-tokio
+      - run: cargo test --locked --no-default-features --features parallel,async-tokio
       - run: cargo test --locked --doc --all-features
+      - run: cargo test --locked --doc --no-default-features
       - run: cargo build --locked --release --bin etctool-rs && ./target/release/etctool-rs --version
 
   deny:

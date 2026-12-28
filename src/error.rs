@@ -66,6 +66,14 @@ pub enum EncodeError {
         /// The unrecognized error metric identifier.
         metric: String,
     },
+
+    /// An async codec task was cancelled before completion.
+    #[error("async codec task was cancelled before completion")]
+    TaskCancelled,
+
+    /// An async codec worker panicked before returning a result.
+    #[error("async codec worker panicked before returning a result")]
+    TaskPanicked,
 }
 
 /// Errors produced when reading or writing KTX v1 files.

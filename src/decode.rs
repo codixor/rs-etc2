@@ -7,6 +7,7 @@ use crate::etc2_rgb::{
     ETC1_MOD, ETC2_DIST, ETC2_PUNCHTHROUGH_MOD, ext4, ext5, ext6, ext7, sign_extend_3,
 };
 use crate::format::TextureFormat;
+use crate::{CancelCheck, NeverCancel};
 
 // ============================================================================
 // Symmetric NaN-Safe 11-Bit Conversion Helpers
@@ -599,11 +600,12 @@ pub fn decode_signed_r11_block_raw(blk: &[u8; 8]) -> [i16; 16] {
 ///
 /// # Errors
 /// Returns [`EncodeError::InputSizeMismatch`] or [`EncodeError::OutputSizeMismatch`].
-pub fn decode_format_rgba8_into(
+pub(crate) fn decode_format_rgba8_into_cancellable<C: CancelCheck>(
     blocks: &[u8],
     dims: Dimensions,
     format: TextureFormat,
     out: &mut [u8],
+    cancel: &C,
 ) -> Result<(), EncodeError> {
     let expected_blocks = dims.encoded_byte_len_for(format);
     if blocks.len() != expected_blocks {
@@ -627,6 +629,9 @@ pub fn decode_format_rgba8_into(
     let bpb = format.block_byte_len();
 
     for by in 0..bh {
+        if cancel.is_cancelled() {
+            return Err(EncodeError::TaskCancelled);
+        }
         let y0 = by * 4;
         let y_max = (h - y0).min(4);
         for bx in 0..bw {
@@ -742,7 +747,31 @@ pub fn decode_format_rgba8_into(
         }
     }
 
+    if cancel.is_cancelled() {
+        return Err(EncodeError::TaskCancelled);
+    }
+
     Ok(())
+}
+
+/// Decodes raw mip-0 blocks in any of the 11 [`TextureFormat`]s into a caller-provided tightly
+/// packed RGBA8 buffer (`width * height * 4`).
+///
+/// Channel expansion follows OpenGL swizzle rules:
+/// - `Etc1` / `Rgb8` / `Srgb8`: `(R, G, B, 255)`.
+/// - `Rgba8` / `Srgba8` / `Rgb8A1` / `Srgb8A1`: `(R, G, B, A)`.
+/// - `R11` / `SignedR11`: `(R8, 0, 0, 255)`.
+/// - `Rg11` / `SignedRg11`: `(R8, G8, 0, 255)`.
+///
+/// # Errors
+/// Returns [`EncodeError::InputSizeMismatch`] or [`EncodeError::OutputSizeMismatch`].
+pub fn decode_format_rgba8_into(
+    blocks: &[u8],
+    dims: Dimensions,
+    format: TextureFormat,
+    out: &mut [u8],
+) -> Result<(), EncodeError> {
+    decode_format_rgba8_into_cancellable(blocks, dims, format, out, &NeverCancel)
 }
 
 /// Decodes raw mip-0 blocks in any of the 11 [`TextureFormat`]s into a newly allocated tightly
@@ -798,11 +827,12 @@ pub fn decode_rgba8(blocks: &[u8], dims: Dimensions) -> Result<Vec<u8>, EncodeEr
 /// # Errors
 /// Returns [`EncodeError::UnsupportedFormat`], [`EncodeError::InputSizeMismatch`], or
 /// [`EncodeError::OutputSizeMismatch`].
-pub fn decode_r11_f32_into(
+pub(crate) fn decode_r11_f32_into_cancellable<C: CancelCheck>(
     blocks: &[u8],
     dims: Dimensions,
     format: TextureFormat,
     out: &mut [f32],
+    cancel: &C,
 ) -> Result<(), EncodeError> {
     let signed = match format {
         TextureFormat::R11 => false,
@@ -833,6 +863,9 @@ pub fn decode_r11_f32_into(
     let bh = dims.blocks_y() as usize;
 
     for by in 0..bh {
+        if cancel.is_cancelled() {
+            return Err(EncodeError::TaskCancelled);
+        }
         let y0 = by * 4;
         let y_max = (h - y0).min(4);
         for bx in 0..bw {
@@ -862,7 +895,26 @@ pub fn decode_r11_f32_into(
         }
     }
 
+    if cancel.is_cancelled() {
+        return Err(EncodeError::TaskCancelled);
+    }
+
     Ok(())
+}
+
+/// Decodes raw `R11` or `SIGNED_R11` mip-0 blocks into a caller-provided normalized `f32` buffer
+/// (`width * height`, in `[0.0, 1.0]` for `R11` or `[-1.0, 1.0]` for `SignedR11`).
+///
+/// # Errors
+/// Returns [`EncodeError::UnsupportedFormat`], [`EncodeError::InputSizeMismatch`], or
+/// [`EncodeError::OutputSizeMismatch`].
+pub fn decode_r11_f32_into(
+    blocks: &[u8],
+    dims: Dimensions,
+    format: TextureFormat,
+    out: &mut [f32],
+) -> Result<(), EncodeError> {
+    decode_r11_f32_into_cancellable(blocks, dims, format, out, &NeverCancel)
 }
 
 /// Decodes raw `R11` or `SIGNED_R11` mip-0 blocks into a newly allocated normalized `f32` vector
@@ -898,11 +950,12 @@ pub fn decode_r11_f32(
 /// # Errors
 /// Returns [`EncodeError::UnsupportedFormat`], [`EncodeError::InputSizeMismatch`], or
 /// [`EncodeError::OutputSizeMismatch`].
-pub fn decode_rg11_f32_into(
+pub(crate) fn decode_rg11_f32_into_cancellable<C: CancelCheck>(
     blocks: &[u8],
     dims: Dimensions,
     format: TextureFormat,
     out: &mut [f32],
+    cancel: &C,
 ) -> Result<(), EncodeError> {
     let signed = match format {
         TextureFormat::Rg11 => false,
@@ -933,6 +986,9 @@ pub fn decode_rg11_f32_into(
     let bh = dims.blocks_y() as usize;
 
     for by in 0..bh {
+        if cancel.is_cancelled() {
+            return Err(EncodeError::TaskCancelled);
+        }
         let y0 = by * 4;
         let y_max = (h - y0).min(4);
         for bx in 0..bw {
@@ -972,7 +1028,26 @@ pub fn decode_rg11_f32_into(
         }
     }
 
+    if cancel.is_cancelled() {
+        return Err(EncodeError::TaskCancelled);
+    }
+
     Ok(())
+}
+
+/// Decodes raw `RG11` or `SIGNED_RG11` mip-0 blocks into a caller-provided interleaved normalized
+/// `f32` buffer (`width * height * 2`, `[r0, g0, r1, g1, ...]`).
+///
+/// # Errors
+/// Returns [`EncodeError::UnsupportedFormat`], [`EncodeError::InputSizeMismatch`], or
+/// [`EncodeError::OutputSizeMismatch`].
+pub fn decode_rg11_f32_into(
+    blocks: &[u8],
+    dims: Dimensions,
+    format: TextureFormat,
+    out: &mut [f32],
+) -> Result<(), EncodeError> {
+    decode_rg11_f32_into_cancellable(blocks, dims, format, out, &NeverCancel)
 }
 
 /// Decodes raw `RG11` or `SIGNED_RG11` mip-0 blocks into a newly allocated interleaved normalized

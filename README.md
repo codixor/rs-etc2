@@ -89,6 +89,7 @@ etc2_rs = { git = "https://github.com/codixor/rs-etc2", default-features = false
 | `parallel` | Yes | Lock-free batched Rayon parallel block encoding (`jobs != 1`) |
 | `png` | Via `cli` | PNG decode/encode support normalized to RGBA8 |
 | `cli` | Yes | Builds the `etctool-rs` binary (`png` + `clap`) |
+| `async-tokio` | No | Opt-in non-blocking Tokio async bridge (`AsyncEncoder` + `*_async` helpers) |
 
 ### As a CLI Binary (`etctool-rs`)
 
@@ -149,6 +150,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### High-Precision 11-Bit `f32` EAC (`R11` / `SIGNED_R11` / `RG11` / `SIGNED_RG11`)
 
 Use `encode_r11_f32` / `decode_r11_f32` (`[0.0, 1.0]` unsigned or `[-1.0, 1.0]` signed) and `encode_rg11_f32` / `decode_rg11_f32` (interleaved `[r, g]` pairs) directly without 8-bit quantization loss.
+
+### Async Tokio Bridge (`async-tokio`)
+
+Enable the opt-in `async-tokio` feature to offload encoding and decoding off Tokio's async reactor (via Rayon + `tokio::sync::oneshot` when `parallel` is enabled, or `tokio::task::spawn_blocking` otherwise), with cooperative cancellation and panic containment:
+
+```rust
+use etc2_rs::{AsyncEncoder, Dimensions, EncodeOptions, TextureFormat, encode_format_async};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dims = Dimensions::new(64, 64)?;
+    let rgba = vec![128u8; dims.rgba_byte_len()];
+
+    // Top-level helpers dispatch onto Rayon's global pool (or spawn_blocking if !parallel)
+    let (blocks, stats) =
+        encode_format_async(rgba, dims, TextureFormat::Rgba8, EncodeOptions::default()).await?;
+    assert_eq!(stats.blocks_total, dims.block_count());
+
+    // Or reuse an AsyncEncoder handle (global or AsyncEncoder::with_threads(N) isolated pool)
+    let encoder = AsyncEncoder::global();
+    let decoded = encoder.decode_rgba8(blocks, dims).await?;
+    assert_eq!(decoded.len(), dims.rgba_byte_len());
+    Ok(())
+}
+```
 
 ---
 

@@ -30,15 +30,18 @@ default = ["cli", "parallel"]
 parallel = ["dep:rayon"]
 png = ["dep:png"]
 cli = ["png", "dep:clap"]
+async-tokio = ["dep:tokio"]
 
 [dependencies]
 thiserror = "2"
 rayon = { version = "1.10", optional = true }
 png = { version = "0.17", optional = true }
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
+tokio = { version = "1.40", default-features = false, features = ["sync", "rt"], optional = true }
 
 [dev-dependencies]
 divan = "0.1"
+tokio = { version = "1.40", default-features = false, features = ["macros", "rt", "rt-multi-thread", "time", "sync"] }
 
 [lints.rust]
 unsafe_code = "forbid"
